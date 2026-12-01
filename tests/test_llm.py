@@ -1,89 +1,158 @@
+import io
+import json
 import sys
+import urllib.error
 from pathlib import Path
-
-import pytest
-from google.genai import errors as genai_errors
-from google.genai import types
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import llm  # noqa: E402
 
 GEMINI = llm.MODELS["Gemini 3.5 Flash-Lite"]
+HAIKU = llm.MODELS["Claude Haiku 5.5"]
 
 
-def _chunk(text=None, finish=None, usage=None):
-    parts = [types.Part(text=text)] if text else []
-    cand = types.Candidate(content=types.Content(role="model", parts=parts), finish_reason=finish)
-    return types.GenerateContentResponse(candidates=[cand], usage_metadata=usage)
+class _FakeSSEStream:
+    def __init__(self, events: list[dict]):
+        lines = []
+        for ev in events:
+            lines.append(f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8"))
+        self._buf = io.BytesIO(b"".join(lines))
+
+    def readline(self) -> bytes:
+        return self._buf.readline()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
 
 
-class _FakeModels:
-    def __init__(self, chunks=None, error=None):
-        self.chunks, self.error, self.calls = chunks or [], error, []
-
-    def generate_content_stream(self, model, contents, config):
-        self.calls.append((model, contents, config))
-        if self.error:
-            raise self.error
-        yield from self.chunks
+def _http_error(url: str, code: int, body: dict) -> urllib.error.HTTPError:
+    fp = io.BytesIO(json.dumps(body).encode("utf-8"))
+    return urllib.error.HTTPError(url, code, "Error", hdrs=None, fp=fp)
 
 
-def _patch_client(monkeypatch, fake):
-    class FakeClient:
-        def __init__(self, api_key):
-            self.models = fake
-
-    monkeypatch.setattr(llm.genai, "Client", FakeClient)
-
-
-def test_gemini_streams_text_and_counts_thinking_tokens(monkeypatch):
-    usage = types.GenerateContentResponseUsageMetadata(
-        prompt_token_count=1000, candidates_token_count=200, thoughts_token_count=300
-    )
-    fake = _FakeModels([_chunk("안녕"), _chunk("하세요", finish="STOP", usage=usage)])
-    _patch_client(monkeypatch, fake)
-    seen = []
-    res = llm.generate(GEMINI, "k", "sys", "user", seen.append)
-    assert res.text == "안녕하세요" and seen == ["안녕", "하세요"]
-    assert (res.input_tokens, res.output_tokens, res.truncated) == (1000, 500, False)
-    model_id, contents, config = fake.calls[0]
-    assert model_id == "gemini-3.5-flash-lite" and config.system_instruction == "sys"
-
-
-def test_gemini_safety_stop_is_error(monkeypatch):
-    _patch_client(monkeypatch, _FakeModels([_chunk(finish="SAFETY")]))
-    with pytest.raises(llm.LLMError, match="SAFETY"):
-        llm.generate(GEMINI, "k", "s", "u", lambda _: None)
+def test_gemini_streams_text_and_counts_thinking_tokens():
+    calls = []
+    events = [
+        {"candidates": [{"content": {"parts": [{"thought": True, "text": "내부생각"}, {"text": "안녕"}]}}]},
+        {
+            "candidates": [{"content": {"parts": [{"text": "하세요"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 1000, "candidatesTokenCount": 200, "thoughtsTokenCount": 300},
+        },
+    ]
+    orig = llm._open_sse
+    llm._open_sse = lambda url, headers, payload: (calls.append((url, headers, payload)) or _FakeSSEStream(events))
+    try:
+        seen = []
+        res = llm.generate(GEMINI, "AIzaTestKey", "sys", "user", seen.append)
+        assert res.text == "안녕하세요" and seen == ["안녕", "하세요"]
+        assert (res.input_tokens, res.output_tokens, res.truncated) == (1000, 500, False)
+        url, headers, payload = calls[0]
+        assert "gemini-3.5-flash-lite:streamGenerateContent?alt=sse" in url
+        assert headers["x-goog-api-key"] == "AIzaTestKey"
+        assert payload["systemInstruction"]["parts"][0]["text"] == "sys"
+    finally:
+        llm._open_sse = orig
 
 
-def test_gemini_rate_limit_message(monkeypatch):
-    err = genai_errors.ClientError(429, {"error": {"code": 429, "message": "quota", "status": "RESOURCE_EXHAUSTED"}})
-    _patch_client(monkeypatch, _FakeModels(error=err))
-    with pytest.raises(llm.LLMError, match="요청 한도"):
-        llm.generate(GEMINI, "k", "s", "u", lambda _: None)
+def test_anthropic_streams_text_and_handles_thinking():
+    calls = []
+    events = [
+        {"type": "message_start", "message": {"usage": {"input_tokens": 1500, "output_tokens": 1}}},
+        {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "사고중..."}},
+        {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "초안 "}},
+        {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "완료"}},
+        {"type": "message_delta", "delta": {"stop_reason": "max_tokens"}, "usage": {"output_tokens": 800}},
+    ]
+    orig = llm._open_sse
+    llm._open_sse = lambda url, headers, payload: (calls.append((url, headers, payload)) or _FakeSSEStream(events))
+    try:
+        seen = []
+        res = llm.generate(HAIKU, "sk-ant-test", "sys_p", "user_m", seen.append)
+        assert res.text == "초안 완료" and seen == ["초안 ", "완료"]
+        assert (res.input_tokens, res.output_tokens, res.truncated) == (1500, 800, True)
+        url, headers, payload = calls[0]
+        assert url == "https://api.anthropic.com/v1/messages"
+        assert headers["x-api-key"] == "sk-ant-test"
+        assert payload["stream"] is True and payload["system"] == "sys_p"
+    finally:
+        llm._open_sse = orig
 
 
-def test_gemini_bad_key_message(monkeypatch):
-    err = genai_errors.ClientError(
-        400, {"error": {"code": 400, "message": "API key not valid. Please pass a valid API key.", "status": "INVALID_ARGUMENT"}}
-    )
-    _patch_client(monkeypatch, _FakeModels(error=err))
-    with pytest.raises(llm.LLMError, match="API 키가 올바르지"):
-        llm.generate(GEMINI, "k", "s", "u", lambda _: None)
+def test_gemini_safety_stop_is_error():
+    orig = llm._open_sse
+    llm._open_sse = lambda *a: _FakeSSEStream([{"candidates": [{"finishReason": "SAFETY"}]}])
+    try:
+        try:
+            llm.generate(GEMINI, "k", "s", "u", lambda _: None)
+            assert False, "Expected LLMError"
+        except llm.LLMError as e:
+            assert "SAFETY" in str(e)
+    finally:
+        llm._open_sse = orig
+
+
+def test_gemini_rate_limit_and_bad_key():
+    orig = llm._open_sse
+    try:
+        llm._open_sse = lambda u, *a: (_ for _ in ()).throw(
+            _http_error(u, 429, {"error": {"code": 429, "message": "quota"}})
+        )
+        try:
+            llm.generate(GEMINI, "k", "s", "u", lambda _: None)
+            assert False, "Expected LLMError"
+        except llm.LLMError as e:
+            assert "요청 한도" in str(e)
+
+        llm._open_sse = lambda u, *a: (_ for _ in ()).throw(
+            _http_error(u, 400, {"error": {"code": 400, "message": "API key not valid. Please pass a valid API key."}})
+        )
+        try:
+            llm.generate(GEMINI, "k", "s", "u", lambda _: None)
+            assert False, "Expected LLMError"
+        except llm.LLMError as e:
+            assert "API 키가 올바르지" in str(e)
+    finally:
+        llm._open_sse = orig
+
+
+def test_anthropic_auth_and_refusal():
+    orig = llm._open_sse
+    try:
+        llm._open_sse = lambda u, *a: (_ for _ in ()).throw(
+            _http_error(u, 401, {"error": {"type": "authentication_error", "message": "invalid x-api-key"}})
+        )
+        try:
+            llm.generate(HAIKU, "bad", "s", "u", lambda _: None)
+            assert False, "Expected LLMError"
+        except llm.LLMError as e:
+            assert "API 키가 올바르지" in str(e)
+
+        llm._open_sse = lambda *a: _FakeSSEStream(
+            [{"type": "message_delta", "delta": {"stop_reason": "refusal"}, "usage": {"output_tokens": 5}}]
+        )
+        try:
+            llm.generate(HAIKU, "k", "s", "u", lambda _: None)
+            assert False, "Expected LLMError"
+        except llm.LLMError as e:
+            assert "처리하지 않았습니다" in str(e)
+    finally:
+        llm._open_sse = orig
 
 
 def test_cost():
-    haiku = llm.MODELS["Claude Haiku 5.5"]
-    assert llm.cost_usd(haiku, 100_000, 100_000) == pytest.approx(0.06)
-    assert llm.cost_usd(haiku, 200_000, 0) == pytest.approx(0.10)  # 10만 토큰 초과 단가
-    assert llm.cost_usd(GEMINI, 1_000_000, 1_000_000) == pytest.approx(2.80)
+    assert abs(llm.cost_usd(HAIKU, 100_000, 100_000) - 0.06) < 1e-9
+    assert abs(llm.cost_usd(HAIKU, 200_000, 0) - 0.10) < 1e-9  # 10만 토큰 초과 단가
+    assert abs(llm.cost_usd(GEMINI, 1_000_000, 1_000_000) - 2.80) < 1e-9
 
 
 def test_check_key():
     google = llm.PROVIDERS["google"]
     assert llm.check_key(google, "AIzaSyExample123") == (None, None)
-    err, _ = llm.check_key(google, "Connection error Is Streamlit still running?")
+    err, _ = llm.check_key(google, "Connection error Is server still running?")
     assert err and "띄어쓰기" in err
     err, warn = llm.check_key(google, "sk-ant-abc")
     assert err is None and "AIza" in warn

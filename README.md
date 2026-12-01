@@ -58,7 +58,8 @@
 
 ## 실행
 
-1. 압축을 푼 폴더에서 **`실행.bat`을 더블클릭**합니다. 처음 실행할 때는 필요한 프로그램을 설치하느라 몇 분 걸립니다.
+1. 압축을 푼 폴더에서 **`실행.bat`을 더블클릭**합니다. 처음 실행할 때만 가벼운 부품(`pypdf`, `keyring`)을 몇 초간 설치합니다.
+   - 실행 환경 폴더는 앱 폴더 안이 아니라 Windows 내부(`%LOCALAPPDATA%\7week-sogyeonseo`)에 만들어지므로, 앱 폴더에는 불필요한 파일이 늘어나지 않고 새 버전을 받아도 부품을 다시 깔지 않습니다.
 2. 브라우저에 앱이 열리면 왼쪽에서 **AI 모델**을 고르고, **API 키** 칸에 해당 키를 붙여넣습니다. **이 PC에 키 저장 (암호화)**를 누르면 다음부터 다시 입력하지 않아도 됩니다.
 
 ### API 키 저장·수정·삭제
@@ -78,7 +79,7 @@
 - 앱이 이미 켜져 있을 때 `실행.bat`을 다시 누르면, 앱을 하나 더 켜지 않고 열려 있는 앱을 브라우저로 보여줍니다.
 - 부품 설치는 처음 실행할 때와 `requirements.txt`가 바뀌었을 때만 합니다.
 
-앱은 이 PC에서만 접속할 수 있도록 설정되어 있습니다(`localhost`).
+앱은 이 PC에서만 접속할 수 있도록 설정되어 있습니다(`127.0.0.1` / `localhost`).
 
 ## 비용 (추정)
 
@@ -98,10 +99,10 @@
 ```
 pip install -r requirements.txt pytest
 python -m pytest tests
-streamlit run app.py
+python app.py
 ```
 
-- `app.py`: 화면, PDF 추출
-- `llm.py`: Claude·Gemini 호출, 모델·단가 목록
+- `app.py` / `static/`: 로컬 웹 서버와 화면(HTML·CSS·JS), PDF 추출
+- `llm.py`: Claude·Gemini 표준 라이브러리 스트리밍 호출, 모델·단가 목록
 - `keystore.py`: API 키 암호화 저장(Windows 자격 증명 관리자)
-- `prompts.py`: 서식과 작성 원칙(AI 지시문)
+- `prompts.py`: 서식과 작성 원칙(AI 지시문), 7번 치료 계획 계산

@@ -18,32 +18,41 @@ if errorlevel 1 (
   exit /b 1
 )
 
-if not exist .venv (
-  echo 처음 실행: 필요한 프로그램을 설치합니다. 몇 분 걸릴 수 있습니다...
-  python -m venv .venv
+rem 이전 버전에서 앱 폴더 안에 생긴 무거운 .venv 폴더가 있으면 정리한다
+if exist ".venv" (
+  echo 이전 버전의 부품 폴더^(.venv^)를 정리하고 있습니다...
+  rmdir /s /q ".venv"
 )
-call .venv\Scripts\activate.bat
+
+rem 앱 폴더에는 파일을 만들지 않고 Windows 로컬 앱 데이터 폴더에 경량 환경을 둔다
+set "APP_DATA_DIR=%LOCALAPPDATA%\7week-sogyeonseo"
+if "%LOCALAPPDATA%"=="" set "APP_DATA_DIR=%USERPROFILE%\.7week-sogyeonseo"
+set "VENV_DIR=%APP_DATA_DIR%\venv"
+set "VENV_PY=%VENV_DIR%\Scripts\python.exe"
+
+if not exist "%VENV_PY%" (
+  echo 처음 실행: 가벼운 실행 환경을 준비합니다...
+  if not exist "%APP_DATA_DIR%" mkdir "%APP_DATA_DIR%"
+  python -m venv "%VENV_DIR%"
+  if errorlevel 1 (
+    echo 실행 환경 준비에 실패했습니다.
+    pause
+    exit /b 1
+  )
+)
 
 rem requirements.txt가 바뀌었을 때만 부품을 설치한다
-python -c "import hashlib; print(hashlib.sha256(open('requirements.txt','rb').read()).hexdigest())" > .venv\req.new
-fc /b .venv\req.new .venv\req.hash > nul 2> nul
+"%VENV_PY%" -c "import hashlib, pathlib, sys; req = hashlib.sha256(pathlib.Path('requirements.txt').read_bytes()).hexdigest(); h = pathlib.Path(sys.argv[1]); sys.exit(0 if h.exists() and h.read_text().strip() == req else 1)" "%APP_DATA_DIR%\req.hash"
 if errorlevel 1 (
-  echo 필요한 부품을 설치합니다...
-  python -m pip install -q -r requirements.txt
+  echo 필요한 부품을 설치합니다 ^(수 초 내에 완료됩니다^)...
+  "%VENV_PY%" -m pip install -q --disable-pip-version-check -r requirements.txt
   if errorlevel 1 (
     echo 부품 설치에 실패했습니다. 인터넷 연결을 확인해 주세요.
     pause
     exit /b 1
   )
-  copy /y .venv\req.new .venv\req.hash > nul
+  "%VENV_PY%" -c "import hashlib, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(hashlib.sha256(pathlib.Path('requirements.txt').read_bytes()).hexdigest())" "%APP_DATA_DIR%\req.hash"
 )
 
-rem Streamlit 첫 실행 시 이메일 입력 질문을 건너뛴다
-if not exist "%USERPROFILE%\.streamlit\credentials.toml" (
-  mkdir "%USERPROFILE%\.streamlit" 2> nul
-  (echo [general]& echo email = "") > "%USERPROFILE%\.streamlit\credentials.toml"
-)
-
-echo 브라우저에서 앱이 열립니다. 종료하려면 이 창을 닫으세요.
-streamlit run app.py
+"%VENV_PY%" app.py
 pause
