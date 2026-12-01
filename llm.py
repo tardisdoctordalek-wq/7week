@@ -1,14 +1,16 @@
-"""Claude(Anthropic)와 Gemini(Google) 호출을 같은 형태로 감싼다."""
+"""Claude(Anthropic)와 Gemini(Google) REST 스트리밍 호출을 파이썬 표준 라이브러리만으로 감싼다."""
 
 from dataclasses import dataclass
+import json
+import ssl
 from typing import Callable
-
-import anthropic
-from google import genai
-from google.genai import errors as genai_errors
-from google.genai import types as genai_types
+import urllib.error
+import urllib.parse
+import urllib.request
 
 MAX_OUTPUT_TOKENS = 16000
+REQUEST_TIMEOUT_SEC = 180
+USER_AGENT = "7week-sogyeonseo/2.0"
 
 # 100만 토큰당 USD (유료 기준). Gemini 무료 키로 쓰면 실제 청구액은 0원이다.
 MODELS = {
@@ -67,81 +69,176 @@ def generate(model: dict, api_key: str, system: str, user: str, on_text: Callabl
     return _generate_google(model["id"], api_key, system, user, on_text)
 
 
-def _generate_anthropic(model_id, api_key, system, user, on_text) -> Result:
-    client = anthropic.Anthropic(api_key=api_key)
+def _open_sse(url: str, headers: dict[str, str], payload: dict):
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req_headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Accept": "text/event-stream",
+        "User-Agent": USER_AGENT,
+        **headers,
+    }
+    req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
+    ctx = ssl.create_default_context()
+    return urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SEC, context=ctx)
+
+
+def _iter_sse_json(resp):
+    """SSE 스트림에서 `data: {...}` 줄을 읽어 파싱한 JSON 객체를 순서대로 내보낸다."""
+    while True:
+        raw_line = resp.readline()
+        if not raw_line:
+            break
+        line = raw_line.decode("utf-8", errors="replace").strip()
+        if not line or not line.startswith("data:"):
+            continue
+        data_str = line[5:].strip()
+        if not data_str or data_str == "[DONE]":
+            continue
+        yield json.loads(data_str)
+
+
+def _extract_error_message(raw: str) -> str:
     try:
-        with client.messages.stream(
-            model=model_id,
-            max_tokens=MAX_OUTPUT_TOKENS,
-            thinking={"type": "adaptive"},
-            output_config={"effort": "medium"},
-            system=system,
-            messages=[{"role": "user", "content": user}],
-        ) as stream:
-            for chunk in stream.text_stream:
-                on_text(chunk)
-            final = stream.get_final_message()
-    except anthropic.AuthenticationError:
-        raise LLMError("API 키가 올바르지 않습니다. 키를 다시 확인해 주세요.")
-    except anthropic.PermissionDeniedError:
-        raise LLMError("이 API 키로는 해당 모델을 사용할 수 없습니다. 콘솔에서 권한·결제 상태를 확인해 주세요.")
-    except anthropic.RateLimitError:
-        raise LLMError("요청 한도를 초과했습니다. 잠시 후 다시 시도해 주세요.")
-    except anthropic.APIStatusError as e:
-        raise LLMError(f"API 오류 ({e.status_code}): {e.message}")
-    except anthropic.APIConnectionError:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            err = parsed.get("error")
+            if isinstance(err, dict) and err.get("message"):
+                return str(err["message"])
+            if isinstance(err, str):
+                return err
+    except ValueError:
+        pass
+    return raw.strip() or "알 수 없는 오류"
+
+
+def _generate_anthropic(model_id: str, api_key: str, system: str, user: str, on_text: Callable[[str], None]) -> Result:
+    url = "https://api.anthropic.com/v1/messages"
+    headers = {
+        "x-api-key": api_key,
+        "anthropic-version": "2023-06-01",
+    }
+    payload = {
+        "model": model_id,
+        "max_tokens": MAX_OUTPUT_TOKENS,
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": "medium"},
+        "system": system,
+        "messages": [{"role": "user", "content": user}],
+        "stream": True,
+    }
+    text_parts: list[str] = []
+    input_tokens = 0
+    output_tokens = 0
+    stop_reason: str | None = None
+
+    try:
+        with _open_sse(url, headers, payload) as resp:
+            for event in _iter_sse_json(resp):
+                etype = event.get("type")
+                if etype == "message_start":
+                    usage = (event.get("message") or {}).get("usage") or {}
+                    input_tokens = usage.get("input_tokens") or input_tokens
+                    output_tokens = usage.get("output_tokens") or output_tokens
+                elif etype == "content_block_delta":
+                    delta = event.get("delta") or {}
+                    if delta.get("type") == "text_delta" and delta.get("text"):
+                        chunk = delta["text"]
+                        text_parts.append(chunk)
+                        on_text(chunk)
+                elif etype == "message_delta":
+                    delta = event.get("delta") or {}
+                    if delta.get("stop_reason"):
+                        stop_reason = delta["stop_reason"]
+                    usage = event.get("usage") or {}
+                    if usage.get("input_tokens") is not None:
+                        input_tokens = usage["input_tokens"]
+                    if usage.get("output_tokens") is not None:
+                        output_tokens = usage["output_tokens"]
+                elif etype == "error":
+                    err = event.get("error") or {}
+                    raise LLMError(f"API 오류: {err.get('message') or '스트리밍 중 오류가 발생했습니다.'}")
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        msg = _extract_error_message(raw)
+        if e.code == 401:
+            raise LLMError("API 키가 올바르지 않습니다. 키를 다시 확인해 주세요.")
+        if e.code == 403:
+            raise LLMError("이 API 키로는 해당 모델을 사용할 수 없습니다. 콘솔에서 권한·결제 상태를 확인해 주세요.")
+        if e.code == 429:
+            raise LLMError("요청 한도를 초과했습니다. 잠시 후 다시 시도해 주세요.")
+        raise LLMError(f"API 오류 ({e.code}): {msg}")
+    except LLMError:
+        raise
+    except (urllib.error.URLError, TimeoutError, OSError):
         raise LLMError("인터넷 연결을 확인해 주세요.")
 
-    if final.stop_reason == "refusal":
+    if stop_reason == "refusal":
         raise LLMError("AI가 이 요청을 처리하지 않았습니다. 자료 내용을 확인하거나 다른 모델로 시도해 주세요.")
     return Result(
-        text="".join(b.text for b in final.content if b.type == "text"),
-        input_tokens=final.usage.input_tokens,
-        output_tokens=final.usage.output_tokens,
-        truncated=final.stop_reason == "max_tokens",
+        text="".join(text_parts),
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        truncated=stop_reason == "max_tokens",
     )
 
 
 _GOOGLE_BLOCKED = {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION", "OTHER"}
 
 
-def _generate_google(model_id, api_key, system, user, on_text) -> Result:
-    client = genai.Client(api_key=api_key)
-    config = genai_types.GenerateContentConfig(system_instruction=system, max_output_tokens=MAX_OUTPUT_TOKENS)
-    text, usage, finish = "", None, None
+def _generate_google(model_id: str, api_key: str, system: str, user: str, on_text: Callable[[str], None]) -> Result:
+    safe_model = urllib.parse.quote(model_id, safe="-._")
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{safe_model}:streamGenerateContent?alt=sse"
+    headers = {"x-goog-api-key": api_key}
+    payload = {
+        "systemInstruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": [{"text": user}]}],
+        "generationConfig": {"maxOutputTokens": MAX_OUTPUT_TOKENS},
+    }
+    text_parts: list[str] = []
+    usage: dict | None = None
+    finish: str | None = None
+
     try:
-        for chunk in client.models.generate_content_stream(model=model_id, contents=user, config=config):
-            if chunk.prompt_feedback and chunk.prompt_feedback.block_reason:
-                raise LLMError("Gemini가 이 요청을 차단했습니다. 자료 내용을 확인하거나 다른 모델로 시도해 주세요.")
-            if chunk.text:
-                text += chunk.text
-                on_text(chunk.text)
-            if chunk.usage_metadata:
-                usage = chunk.usage_metadata
-            if chunk.candidates and chunk.candidates[0].finish_reason:
-                finish = chunk.candidates[0].finish_reason.name
-    except genai_errors.ClientError as e:
+        with _open_sse(url, headers, payload) as resp:
+            for event in _iter_sse_json(resp):
+                items = event if isinstance(event, list) else [event]
+                for item in items:
+                    feedback = item.get("promptFeedback") or {}
+                    if feedback.get("blockReason"):
+                        raise LLMError("Gemini가 이 요청을 차단했습니다. 자료 내용을 확인하거나 다른 모델로 시도해 주세요.")
+                    for cand in item.get("candidates") or []:
+                        parts = (cand.get("content") or {}).get("parts") or []
+                        for part in parts:
+                            if not part.get("thought") and part.get("text"):
+                                chunk = part["text"]
+                                text_parts.append(chunk)
+                                on_text(chunk)
+                        if cand.get("finishReason"):
+                            finish = cand["finishReason"]
+                    if item.get("usageMetadata"):
+                        usage = item["usageMetadata"]
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        msg = _extract_error_message(raw)
         if e.code == 429:
             raise LLMError("요청 한도를 초과했습니다. 무료 키는 분당·하루 요청 수 제한이 있습니다. 잠시 후 다시 시도해 주세요.")
-        if e.code in (400, 401, 403) and "key" in str(e).lower():
+        if e.code in (400, 401, 403) and ("key" in msg.lower() or "key" in raw.lower()):
             raise LLMError("API 키가 올바르지 않습니다. Google AI Studio에서 키를 다시 확인해 주세요.")
         if e.code == 404:
             raise LLMError(f"모델 '{model_id}'을(를) 찾을 수 없습니다. 모델 이름이 바뀌었을 수 있습니다.")
-        raise LLMError(f"Gemini API 오류 ({e.code}): {e.message}")
-    except genai_errors.ServerError as e:
-        raise LLMError(f"Gemini 서버 오류 ({e.code}). 잠시 후 다시 시도해 주세요.")
-    except genai_errors.APIError as e:
-        raise LLMError(f"Gemini API 오류 ({e.code}): {e.message}")
+        if e.code >= 500:
+            raise LLMError(f"Gemini 서버 오류 ({e.code}). 잠시 후 다시 시도해 주세요.")
+        raise LLMError(f"Gemini API 오류 ({e.code}): {msg}")
     except LLMError:
         raise
-    except Exception as e:  # 네트워크 오류 등. 구글 SDK 버전마다 예외 종류가 달라 넓게 받는다.
+    except Exception as e:
         raise LLMError(f"Gemini 연결 오류: 인터넷 연결을 확인해 주세요. ({type(e).__name__})")
 
     if finish in _GOOGLE_BLOCKED:
         raise LLMError(f"Gemini가 응답을 중단했습니다 (사유: {finish}). 다른 모델로 시도해 주세요.")
     return Result(
-        text=text,
-        input_tokens=(usage.prompt_token_count or 0) if usage else 0,
-        output_tokens=((usage.candidates_token_count or 0) + (usage.thoughts_token_count or 0)) if usage else 0,
+        text="".join(text_parts),
+        input_tokens=(usage.get("promptTokenCount") or 0) if usage else 0,
+        output_tokens=((usage.get("candidatesTokenCount") or 0) + (usage.get("thoughtsTokenCount") or 0)) if usage else 0,
         truncated=finish == "MAX_TOKENS",
     )
