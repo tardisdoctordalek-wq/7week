@@ -164,11 +164,15 @@ manual_accident = date_col.date_input(
     "사고일 (비워 두면 AI가 진료기록에서 찾음)", value=None, format="YYYY.MM.DD", disabled=busy
 )
 weeks = weeks_col.radio(
-    "추가 치료 기간", prompts.WEEK_OPTIONS, format_func=lambda w: f"{w}주", horizontal=True, disabled=busy
+    "추가 치료 기간",
+    prompts.WEEK_OPTIONS,
+    format_func=lambda w: f"{w}주 (완화 {prompts.PHASE_WEEKS[w][0]}주·재활 {prompts.PHASE_WEEKS[w][1]}주)",
+    horizontal=True,
+    disabled=busy,
 )
 if manual_accident:
-    week8, end = prompts.TreatmentPlan(manual_accident, weeks).dates()
-    st.caption(f"입력한 사고일 기준: 8주 경과일 {week8:%Y.%m.%d} · 종료일 {end:%Y.%m.%d}")
+    start_date, end_date = prompts.TreatmentPlan(manual_accident, weeks).dates()
+    st.caption(f"입력한 사고일 기준 추가 치료 기간: {start_date:%Y.%m.%d} ~ {end_date:%Y.%m.%d} ({weeks}주)")
 
 memo = st.text_area(
     "원장님 메모 (선택)",

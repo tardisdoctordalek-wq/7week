@@ -20,8 +20,12 @@ ITEMS = [
     "의학적으로 필요한 검사 및 영상 결과",
 ]
 
-# 7번 추가 치료 기간 선택지(주)
+# 7번 추가 치료 기간 선택지(주)와 단계별 배분 (증상 완화 주수, 일상생활 복귀 재활 주수)
 WEEK_OPTIONS = [4, 8]
+PHASE_WEEKS = {
+    4: (3, 1),
+    8: (6, 2),
+}
 
 # 작성 방식
 MODE_FACTS = "기록 사실만"
@@ -43,16 +47,27 @@ class TreatmentPlan:
     modalities: str = DEFAULT_MODALITIES
 
     def dates(self) -> tuple[date, date]:
-        # 사고일을 1일째로 세어 56일째가 8주 경과일 (예: 2026-09-20 → 2026-11-14)
-        week8 = self.accident + timedelta(days=55)
-        return week8, week8 + timedelta(weeks=self.weeks)
+        # 사고일을 1일째로 세어 56일째가 8주 경과일, 그 다음 날(57일째)이 추가 치료 시작일
+        # 예: 사고일 2026-09-20 → 8주 경과일 2026-11-14 → 추가 치료 2026-11-15 ~ 2027-01-09 (8주)
+        start = self.accident + timedelta(days=56)
+        end = start + timedelta(weeks=self.weeks) - timedelta(days=1)
+        return start, end
+
+    def phase_weeks(self) -> tuple[int, int]:
+        if self.weeks in PHASE_WEEKS:
+            return PHASE_WEEKS[self.weeks]
+        rehab = max(1, self.weeks // 4)
+        return self.weeks - rehab, rehab
 
     def sentence(self) -> str:
-        week8, end = self.dates()
+        start, end = self.dates()
+        relief, rehab = self.phase_weeks()
         return (
-            f"증상 조절 및 기능 회복을 위한 {self.frequency}의 {self.modalities} 등이 필요하며, "
-            f"사고일 기준 8주 경과일 {week8:%Y.%m.%d} 이후에도 약 {self.weeks}주간 {end:%Y.%m.%d}까지의 "
-            "추가적인 치료 및 경과 관찰이 필요할 것으로 판단됨."
+            f"{start:%Y.%m.%d}부터 {end:%Y.%m.%d}까지 {self.frequency}의 {self.modalities} 등을 시행하며, "
+            f"통증 및 제반 증상 완화를 위한 {relief}주, 일상생활 복귀를 위한 재활 {rehab}주 등 "
+            f"총 {self.weeks}주의 추가 치료가 필요함.\n"
+            "향후 회복 상태와 치료 반응을 재평가하여 치료의 지속 여부 및 기간은 조정될 수 있음. "
+            "또한 미발견 상병이나 합병증 병발 시 추가 진단을 요함."
         )
 
 
