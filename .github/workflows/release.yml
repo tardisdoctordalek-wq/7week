@@ -56,7 +56,7 @@ jobs:
               assert crlf > 0 and lf_only == 0, f"실행.bat line ending error: crlf={crlf}, lf_only={lf_only}"
               print(f"Verified {bat_entry}: UTF-8 flag OK, {crlf} CRLF lines, 0 LF-only")
           PY
-          echo "zip_file=${ZIP_FILE}" >> "$GITHUB_ENV"
+          echo "ZIP_FILE=${ZIP_FILE}" >> "$GITHUB_ENV"
 
       - name: Upload named ZIP to GitHub Release
         env:
