@@ -165,6 +165,11 @@
 
     el.apiKeyLabel.textContent = `${prov.name} API 키`;
     el.apiKeyInput.value = prov.currentKey;
+    if (pid === "google") {
+      el.googleWarning.textContent = model.paidOnly
+        ? "이 모델은 Google 유료(결제 등록) 키 전용입니다. 유료 사용은 구글 제품 개선(학습) 대상에서 제외됩니다. 무료 키로 쓰시려면 Gemini Helium·3.8 Flash·3.5 Flash-Lite를 선택해 주세요."
+        : "Google 무료 키(결제 미등록)로 쓰면, 구글 약관상 입력 자료가 제품 개선에 사용되고 사람 검토자가 읽을 수 있습니다. 결제를 등록한 유료 사용은 해당되지 않습니다.";
+    }
     el.googleWarning.classList.toggle("hidden", pid !== "google");
 
     showAlert(el.keyNoticeAlert, "info", prov.notice);
@@ -456,7 +461,7 @@
     el.tabCheckContent.textContent = r.review || "검토사항이 출력되지 않았습니다.";
 
     const krw = Math.round(r.cost * state.config.krwPerUsd).toLocaleString("ko-KR");
-    const googleFreeNote = r.provider === "google" ? " · Google 무료 키라면 실제 청구액은 0원" : "";
+    const googleFreeNote = r.provider === "google" && !r.paidOnly ? " · Google 무료 키라면 실제 청구액은 0원" : "";
     el.usageFooter.textContent =
       `${r.model} · ${r.mode} · 추가 치료 ${state.weeks}주 · ` +
       `입력 ${r.inputTokens.toLocaleString("ko-KR")} 토큰 · 출력 ${r.outputTokens.toLocaleString("ko-KR")} 토큰 (AI 사고과정 포함) · ` +

@@ -76,7 +76,11 @@ def test_server_endpoints_caching_and_plan(tmp_path, monkeypatch):
 
         # 3) 설정 조회 및 키 저장·삭제
         status, cfg = _api(base_url, token, "/api/config")
-        assert status == 200 and len(cfg["models"]) == 4 and cfg["version"] == app.APP_VERSION
+        assert status == 200 and len(cfg["models"]) == len(llm.MODELS) == 7 and cfg["version"] == app.APP_VERSION
+        by_id = {m["id"]: m for m in cfg["models"]}
+        assert by_id["gemini-helium"]["paidOnly"] is False
+        assert by_id["gemini-4-neon"]["paidOnly"] is True
+        assert by_id["gemini-4-carbon"]["paidOnly"] is True
 
         status, save_res = _api(base_url, token, "/api/key/save", {"providerId": "google", "key": "AIzaValidKey123"})
         assert status == 200 and "암호화" in save_res["message"]
