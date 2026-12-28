@@ -30,7 +30,7 @@ APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8501
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 GITHUB_REPO = "tardisdoctordalek-wq/7week"
 RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
 LATEST_RELEASE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -278,7 +278,12 @@ class AppHandler(BaseHTTPRequestHandler):
                     "notice": notice,
                 }
             models_out = [
-                {"label": label, "id": m["id"], "provider": m["provider"]}
+                {
+                    "label": label,
+                    "id": m["id"],
+                    "provider": m["provider"],
+                    "paidOnly": bool(m.get("paid_only")),
+                }
                 for label, m in llm.MODELS.items()
             ]
             weeks_out = [
@@ -496,6 +501,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 "model": model_label,
                 "mode": mode,
                 "provider": model["provider"],
+                "paidOnly": bool(model.get("paid_only")),
             }
             self.server.state.put_result(req_id, result)
             self._send_sse_event({"type": "done", "result": result | {"reused": False}})

@@ -54,6 +54,7 @@ def test_gemini_streams_text_and_counts_thinking_tokens():
         assert "gemini-3.5-flash-lite:streamGenerateContent?alt=sse" in url
         assert headers["x-goog-api-key"] == "AIzaTestKey"
         assert payload["systemInstruction"]["parts"][0]["text"] == "sys"
+        assert payload["generationConfig"]["maxOutputTokens"] == llm.GOOGLE_MAX_OUTPUT_TOKENS == 65536
     finally:
         llm._open_sse = orig
 
@@ -115,6 +116,15 @@ def test_gemini_rate_limit_and_bad_key():
             assert False, "Expected LLMError"
         except llm.LLMError as e:
             assert "API 키가 올바르지" in str(e)
+
+        llm._open_sse = lambda u, *a: (_ for _ in ()).throw(
+            _http_error(u, 403, {"error": {"code": 403, "message": "model requires billing"}})
+        )
+        try:
+            llm.generate(llm.MODELS["Gemini 4 Neon (유료 전용)"], "k", "s", "u", lambda _: None)
+            assert False, "Expected LLMError"
+        except llm.LLMError as e:
+            assert "결제 등록" in str(e)
     finally:
         llm._open_sse = orig
 
@@ -152,6 +162,9 @@ def test_cost():
     flash38 = llm.MODELS["Gemini 3.8 Flash"]
     assert abs(llm.cost_usd(flash38, 1_000_000, 1_000_000, today=date(2026, 12, 31)) - 4.50) < 1e-9
     assert abs(llm.cost_usd(flash38, 1_000_000, 1_000_000, today=date(2027, 1, 1)) - 9.00) < 1e-9
+    assert abs(llm.cost_usd(llm.MODELS["Gemini Helium"], 1_000_000, 1_000_000) - 9.00) < 1e-9
+    assert abs(llm.cost_usd(llm.MODELS["Gemini 4 Neon (유료 전용)"], 1_000_000, 1_000_000) - 18.00) < 1e-9
+    assert abs(llm.cost_usd(llm.MODELS["Gemini 4 Carbon (유료 전용)"], 1_000_000, 1_000_000) - 24.00) < 1e-9
 
 
 def test_check_key():

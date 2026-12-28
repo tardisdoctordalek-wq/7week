@@ -1,0 +1,66 @@
+name: Release Asset
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach named ZIP asset (e.g. v2.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  attach-zip:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          TAG="${INPUT_TAG:-$EVENT_TAG}"
+          if [ -z "$TAG" ]; then
+            echo "Release tag is empty" >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Build named ZIP and verify 실행.bat CRLF endings
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          ZIP_FILE="7week-${TAG}.zip"
+          git archive --format=zip --prefix="7week ${TAG}/" -o "${ZIP_FILE}" HEAD
+          python3 - <<'PY'
+          import os, zipfile
+
+          tag = os.environ["TAG"]
+          zip_file = f"7week-{tag}.zip"
+          bat_entry = f"7week {tag}/실행.bat"
+          with zipfile.ZipFile(zip_file, "r") as zf:
+              info = zf.getinfo(bat_entry)
+              assert info.flag_bits & 0x800, "UTF-8 filename flag (bit 11) missing"
+              data = zf.read(bat_entry)
+              crlf = data.count(b"\r\n")
+              lf_only = data.replace(b"\r\n", b"").count(b"\n")
+              assert crlf > 0 and lf_only == 0, f"실행.bat line ending error: crlf={crlf}, lf_only={lf_only}"
+              print(f"Verified {bat_entry}: UTF-8 flag OK, {crlf} CRLF lines, 0 LF-only")
+          PY
+          echo "zip_file=${ZIP_FILE}" >> "$GITHUB_ENV"
+
+      - name: Upload named ZIP to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          gh release upload "${TAG}" "${ZIP_FILE}#7week ${TAG}.zip" --clobber

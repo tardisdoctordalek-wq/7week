@@ -10,8 +10,9 @@ import urllib.parse
 import urllib.request
 
 MAX_OUTPUT_TOKENS = 16000
+GOOGLE_MAX_OUTPUT_TOKENS = 65536  # Gemini 3/4 사고+출력 통합 상한 (64K)
 REQUEST_TIMEOUT_SEC = 180
-USER_AGENT = "7week-sogyeonseo/2.1"
+USER_AGENT = "7week-sogyeonseo/2.2"
 
 # 100만 토큰당 USD (유료 기준). Gemini 무료 키로 쓰면 실제 청구액은 0원이다.
 MODELS = {
@@ -26,6 +27,13 @@ MODELS = {
         "provider": "google", "id": "gemini-3.8-flash",
         "in": 0.75, "out": 3.75,
         "rate_change_date": date(2027, 1, 1), "in_after": 1.50, "out_after": 7.50,
+    },
+    "Gemini Helium": {"provider": "google", "id": "gemini-helium", "in": 1.50, "out": 7.50},
+    "Gemini 4 Neon (유료 전용)": {
+        "provider": "google", "id": "gemini-4-neon", "in": 3.00, "out": 15.00, "paid_only": True,
+    },
+    "Gemini 4 Carbon (유료 전용)": {
+        "provider": "google", "id": "gemini-4-carbon", "in": 4.00, "out": 20.00, "paid_only": True,
     },
 }
 
@@ -203,7 +211,7 @@ def _generate_google(model_id: str, api_key: str, system: str, user: str, on_tex
     payload = {
         "systemInstruction": {"parts": [{"text": system}]},
         "contents": [{"role": "user", "parts": [{"text": user}]}],
-        "generationConfig": {"maxOutputTokens": MAX_OUTPUT_TOKENS},
+        "generationConfig": {"maxOutputTokens": GOOGLE_MAX_OUTPUT_TOKENS},
     }
     text_parts: list[str] = []
     usage: dict | None = None
@@ -232,9 +240,17 @@ def _generate_google(model_id: str, api_key: str, system: str, user: str, on_tex
         raw = e.read().decode("utf-8", errors="replace")
         msg = _extract_error_message(raw)
         if e.code == 429:
-            raise LLMError("요청 한도를 초과했습니다. 무료 키는 분당·하루 요청 수 제한이 있습니다. 잠시 후 다시 시도해 주세요.")
+            raise LLMError(
+                "요청 한도를 초과했습니다. 무료 키는 분당·하루 요청 수 제한이 있으며, "
+                "유료 전용 모델(Neon·Carbon)은 결제 등록이 필요합니다. 잠시 후 다시 시도해 주세요."
+            )
         if e.code in (400, 401, 403) and ("key" in msg.lower() or "key" in raw.lower()):
             raise LLMError("API 키가 올바르지 않습니다. Google AI Studio에서 키를 다시 확인해 주세요.")
+        if e.code == 403:
+            raise LLMError(
+                "이 API 키로는 해당 모델을 사용할 수 없습니다. "
+                "유료 전용 모델(Neon·Carbon)은 Google AI Studio에서 결제 등록이 필요합니다."
+            )
         if e.code == 404:
             raise LLMError(f"모델 '{model_id}'을(를) 찾을 수 없습니다. 모델 이름이 바뀌었을 수 있습니다.")
         if e.code >= 500:
