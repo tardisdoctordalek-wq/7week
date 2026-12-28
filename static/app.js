@@ -18,6 +18,9 @@
 
   // Elements
   const el = {
+    updateBanner: document.getElementById("update-banner"),
+    updateBannerLink: document.getElementById("update-banner-link"),
+    updateBannerClose: document.getElementById("update-banner-close"),
     modelSelect: document.getElementById("model-select"),
     apiKeyLabel: document.getElementById("api-key-label"),
     apiKeyInput: document.getElementById("api-key-input"),
@@ -727,7 +730,29 @@
       URL.revokeObjectURL(url);
     });
 
+    el.updateBannerClose.addEventListener("click", () => {
+      el.updateBanner.classList.add("hidden");
+    });
+
+    async function checkUpdateLater() {
+      try {
+        const updateResp = await apiFetch("/api/update-check");
+        if (!updateResp.ok) return;
+        const data = await updateResp.json();
+        if (!data.updateAvailable || !data.latestVersion) return;
+        const url = typeof data.releaseUrl === "string" && data.releaseUrl.startsWith("https://github.com/")
+          ? data.releaseUrl
+          : "https://github.com/tardisdoctordalek-wq/7week/releases";
+        el.updateBannerLink.href = url;
+        el.updateBannerLink.textContent = `새 버전(${data.latestVersion})이 나왔습니다 — 여기를 누르면 릴리즈 페이지로 이동합니다 ↗`;
+        el.updateBanner.classList.remove("hidden");
+      } catch {
+        // 오프라인이거나 확인에 실패하면 조용히 넘어간다.
+      }
+    }
+
     syncProviderUI();
+    setTimeout(checkUpdateLater, 1500);
   }
 
   init();
