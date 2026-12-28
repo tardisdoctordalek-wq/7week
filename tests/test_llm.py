@@ -144,9 +144,14 @@ def test_anthropic_auth_and_refusal():
 
 
 def test_cost():
+    from datetime import date
+
     assert abs(llm.cost_usd(HAIKU, 100_000, 100_000) - 0.06) < 1e-9
     assert abs(llm.cost_usd(HAIKU, 200_000, 0) - 0.10) < 1e-9  # 10만 토큰 초과 단가
     assert abs(llm.cost_usd(GEMINI, 1_000_000, 1_000_000) - 2.80) < 1e-9
+    flash38 = llm.MODELS["Gemini 3.8 Flash"]
+    assert abs(llm.cost_usd(flash38, 1_000_000, 1_000_000, today=date(2026, 12, 31)) - 4.50) < 1e-9
+    assert abs(llm.cost_usd(flash38, 1_000_000, 1_000_000, today=date(2027, 1, 1)) - 9.00) < 1e-9
 
 
 def test_check_key():

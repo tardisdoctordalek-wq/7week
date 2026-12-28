@@ -1,6 +1,7 @@
 """Claude(Anthropic)와 Gemini(Google) REST 스트리밍 호출을 파이썬 표준 라이브러리만으로 감싼다."""
 
 from dataclasses import dataclass
+from datetime import date
 import json
 import ssl
 from typing import Callable
@@ -10,7 +11,7 @@ import urllib.request
 
 MAX_OUTPUT_TOKENS = 16000
 REQUEST_TIMEOUT_SEC = 180
-USER_AGENT = "7week-sogyeonseo/2.0"
+USER_AGENT = "7week-sogyeonseo/2.1"
 
 # 100만 토큰당 USD (유료 기준). Gemini 무료 키로 쓰면 실제 청구액은 0원이다.
 MODELS = {
@@ -20,8 +21,12 @@ MODELS = {
     },
     "Claude Sonnet 5.5": {"provider": "anthropic", "id": "claude-sonnet-5-5", "in": 2.00, "out": 10.00},
     "Gemini 3.5 Flash-Lite": {"provider": "google", "id": "gemini-3.5-flash-lite", "in": 0.30, "out": 2.50},
-    # 2026-12-31까지 할인가. 2027-01-01부터 $1.50 / $7.50.
-    "Gemini 3.8 Flash": {"provider": "google", "id": "gemini-3.8-flash", "in": 0.75, "out": 3.75},
+    # 2026-12-31까지 할인가($0.75 / $3.75). 2027-01-01부터 $1.50 / $7.50 자동 적용.
+    "Gemini 3.8 Flash": {
+        "provider": "google", "id": "gemini-3.8-flash",
+        "in": 0.75, "out": 3.75,
+        "rate_change_date": date(2027, 1, 1), "in_after": 1.50, "out_after": 7.50,
+    },
 }
 
 PROVIDERS = {
@@ -56,10 +61,16 @@ class Result:
     truncated: bool
 
 
-def cost_usd(model: dict, input_tokens: int, output_tokens: int) -> float:
-    long_prompt = "long_threshold" in model and input_tokens > model["long_threshold"]
-    rate_in = model["in_long"] if long_prompt else model["in"]
-    rate_out = model["out_long"] if long_prompt else model["out"]
+def cost_usd(model: dict, input_tokens: int, output_tokens: int, today: date | None = None) -> float:
+    ref_date = today or date.today()
+    rate_in = model["in"]
+    rate_out = model["out"]
+    if "rate_change_date" in model and ref_date >= model["rate_change_date"]:
+        rate_in = model["in_after"]
+        rate_out = model["out_after"]
+    if "long_threshold" in model and input_tokens > model["long_threshold"]:
+        rate_in = model["in_long"]
+        rate_out = model["out_long"]
     return (input_tokens * rate_in + output_tokens * rate_out) / 1_000_000
 
 

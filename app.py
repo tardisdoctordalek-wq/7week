@@ -13,8 +13,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 from pathlib import Path
+import re
 import secrets
+import ssl
 import threading
+import time
+import urllib.error
+import urllib.request
 import webbrowser
 
 import keystore
@@ -25,11 +30,64 @@ APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8501
+APP_VERSION = "2.1.0"
+GITHUB_REPO = "tardisdoctordalek-wq/7week"
+RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
+LATEST_RELEASE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+UPDATE_CHECK_TTL_SEC = 3600
+UPDATE_CHECK_FAIL_TTL_SEC = 300
+UPDATE_CHECK_TIMEOUT_SEC = 4
 KRW_PER_USD = 1400  # 비용 표시용 환율 (추정치)
 MIN_CHARS_PER_PAGE = 30  # 이보다 글자가 적으면 스캔(이미지) PDF로 본다
 MAX_CACHE_ENTRIES = 30
 
 RECORD_KINDS = ["통원", "입원", "진단서", "영상·검사", "기타"]
+
+_VERSION_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)$")
+
+
+def parse_version(tag: str) -> tuple[int, int, int] | None:
+    """'v2.1.0' 또는 '2.1.0' 형식의 버전 문자열을 숫자 튜플로 변환한다."""
+    m = _VERSION_RE.match((tag or "").strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def is_newer_version(latest_tag: str, current_version: str = APP_VERSION) -> bool:
+    """latest_tag가 current_version보다 최신 버전인지 숫자 기준으로 비교한다."""
+    latest = parse_version(latest_tag)
+    current = parse_version(current_version)
+    if latest is None or current is None:
+        return False
+    return latest > current
+
+
+def fetch_latest_release() -> tuple[str, str] | None:
+    """GitHub 최신 릴리즈의 (tag_name, release_url)을 조회한다. 실패 시 None."""
+    req = urllib.request.Request(
+        LATEST_RELEASE_API_URL,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": llm.USER_AGENT,
+        },
+        method="GET",
+    )
+    ctx = ssl.create_default_context()
+    try:
+        with urllib.request.urlopen(req, timeout=UPDATE_CHECK_TIMEOUT_SEC, context=ctx) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("draft") or data.get("prerelease"):
+        return None
+    tag = str(data.get("tag_name") or "").strip()
+    if not tag or parse_version(tag) is None:
+        return None
+    html_url = str(data.get("html_url") or "").strip()
+    if not html_url.startswith(RELEASES_PAGE_URL):
+        html_url = RELEASES_PAGE_URL
+    return tag, html_url
 
 
 def guess_kind(filename: str) -> str:
@@ -85,6 +143,8 @@ class AppState:
         self.result_cache: OrderedDict[str, dict] = OrderedDict()
         self.cache_lock = threading.Lock()
         self.gen_lock = threading.Lock()
+        self.update_cache: tuple[float, dict] | None = None
+        self.update_lock = threading.Lock()
 
     def put_pages(self, file_id: str, pages: list[str]) -> None:
         with self.cache_lock:
@@ -113,6 +173,37 @@ class AppState:
             if res is not None:
                 self.result_cache.move_to_end(req_id)
             return res
+
+    def check_update(self) -> dict:
+        with self.update_lock:
+            now = time.monotonic()
+            if self.update_cache is not None and now < self.update_cache[0]:
+                return self.update_cache[1]
+
+            try:
+                latest = fetch_latest_release()
+            except Exception:
+                latest = None
+
+            if latest is None:
+                payload = {
+                    "currentVersion": APP_VERSION,
+                    "updateAvailable": False,
+                    "latestVersion": None,
+                    "releaseUrl": RELEASES_PAGE_URL,
+                }
+                self.update_cache = (now + UPDATE_CHECK_FAIL_TTL_SEC, payload)
+                return payload
+
+            tag, html_url = latest
+            payload = {
+                "currentVersion": APP_VERSION,
+                "updateAvailable": is_newer_version(tag, APP_VERSION),
+                "latestVersion": tag,
+                "releaseUrl": html_url,
+            }
+            self.update_cache = (now + UPDATE_CHECK_TTL_SEC, payload)
+            return payload
 
 
 class AppServer(ThreadingHTTPServer):
@@ -197,6 +288,7 @@ class AppHandler(BaseHTTPRequestHandler):
             self._send_json(
                 HTTPStatus.OK,
                 {
+                    "version": APP_VERSION,
                     "models": models_out,
                     "providers": providers_out,
                     "recordKinds": RECORD_KINDS,
@@ -206,6 +298,11 @@ class AppHandler(BaseHTTPRequestHandler):
                     "krwPerUsd": KRW_PER_USD,
                 },
             )
+            return
+        if path == "/api/update-check":
+            if not self._check_token():
+                return
+            self._send_json(HTTPStatus.OK, self.server.state.check_update())
             return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "찾을 수 없는 경로입니다."})
 
@@ -313,7 +410,7 @@ class AppHandler(BaseHTTPRequestHandler):
 
         accident = manual_acc or ai_acc
         plan = prompts.TreatmentPlan(accident, weeks) if accident else None
-        final_draft = prompts.apply_fixed_answers(draft, plan) if draft else ""
+        final_draft = prompts.enforce_template(draft, plan) if draft else ""
         submit_text = prompts.strip_citations(final_draft) if final_draft else ""
 
         self._send_json(

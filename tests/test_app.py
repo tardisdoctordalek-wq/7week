@@ -76,7 +76,7 @@ def test_server_endpoints_caching_and_plan(tmp_path, monkeypatch):
 
         # 3) 설정 조회 및 키 저장·삭제
         status, cfg = _api(base_url, token, "/api/config")
-        assert status == 200 and len(cfg["models"]) == 4
+        assert status == 200 and len(cfg["models"]) == 4 and cfg["version"] == app.APP_VERSION
 
         status, save_res = _api(base_url, token, "/api/key/save", {"providerId": "google", "key": "AIzaValidKey123"})
         assert status == 200 and "암호화" in save_res["message"]
@@ -108,8 +108,8 @@ def test_server_endpoints_caching_and_plan(tmp_path, monkeypatch):
         )
         assert "=== [통원] 입원기록.pdf p.1 ===" in ext2["records"]
 
-        # 5) 7번 치료 계획 렌더링 및 근거 제거
-        sample_draft = "1) 통증 : VAS 7 [근거: 통원 p.1]\n7) 필요한 치료 : (앱에서 작성)\n8) 검사 : 없음"
+        # 5) 기본 서식 복원·7번 치료 계획 렌더링 및 근거 제거
+        sample_draft = "변형된 서두입니다.\n1) 통증 : VAS 7 [근거: 통원 p.1]\n7) 필요한 치료 : (앱에서 작성)\n8) 검사 : 없음\n위와 같이 소견합니다."
         _, plan_res = _api(
             base_url,
             token,
@@ -118,6 +118,10 @@ def test_server_endpoints_caching_and_plan(tmp_path, monkeypatch):
         )
         assert plan_res["manualStartDate"] == "2026.11.15"
         assert plan_res["manualEndDate"] == "2027.01.09"
+        assert plan_res["finalDraft"].startswith(prompts.OPENING + "\n\n")
+        assert f"1) {prompts.ITEMS[0]} : VAS 7 [근거: 통원 p.1]" in plan_res["finalDraft"]
+        assert f"8) {prompts.ITEMS[7]} : 없음" in plan_res["finalDraft"]
+        assert "위와 같이 소견합니다." not in plan_res["finalDraft"]
         assert "완화를 위한 6주, 일상생활 복귀를 위한 재활 2주 등 총 8주" in plan_res["finalDraft"]
         assert "[근거:" not in plan_res["submitText"]
 
@@ -175,3 +179,61 @@ def test_server_endpoints_caching_and_plan(tmp_path, monkeypatch):
         server.shutdown()
         server.server_close()
         keyring.set_keyring(old_kr)
+
+
+def test_update_check_endpoint(tmp_path, monkeypatch):
+    assert app.is_newer_version("v2.10.0", "2.2.0") is True
+    assert app.is_newer_version("v2.1.0", "2.1.0") is False
+    assert app.is_newer_version("v2.0.0", "2.1.0") is False
+    assert app.is_newer_version("invalid", "2.1.0") is False
+
+    server = app.AppServer(("127.0.0.1", 0), state=app.AppState(app_dir=tmp_path))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_port}"
+    token = server.state.token
+
+    try:
+        # 토큰 없으면 403
+        try:
+            urllib.request.urlopen(base_url + "/api/update-check", timeout=5)
+            assert False, "Expected 403 without token"
+        except urllib.error.HTTPError as e:
+            assert e.code == 403
+
+        calls = []
+
+        def fake_newer():
+            calls.append(1)
+            return ("v9.0.0", f"{app.RELEASES_PAGE_URL}/tag/v9.0.0")
+
+        monkeypatch.setattr(app, "fetch_latest_release", fake_newer)
+        st, data = _api(base_url, token, "/api/update-check")
+        assert st == 200 and data["updateAvailable"] is True
+        assert data["latestVersion"] == "v9.0.0"
+        assert data["releaseUrl"] == f"{app.RELEASES_PAGE_URL}/tag/v9.0.0"
+        assert len(calls) == 1
+
+        # 캐시 재사용으로 중복 호출 방지
+        _, data2 = _api(base_url, token, "/api/update-check")
+        assert data2 == data and len(calls) == 1
+
+        # 동일 버전 / 구버전
+        for tag in (f"v{app.APP_VERSION}", "v2.0.0"):
+            server.state.update_cache = None
+            monkeypatch.setattr(app, "fetch_latest_release", lambda t=tag: (t, app.RELEASES_PAGE_URL))
+            _, d = _api(base_url, token, "/api/update-check")
+            assert d["updateAvailable"] is False and d["latestVersion"] == tag
+
+        # 네트워크 오류 시 조용히 False 반환
+        server.state.update_cache = None
+
+        def fake_error():
+            raise RuntimeError("offline")
+
+        monkeypatch.setattr(app, "fetch_latest_release", fake_error)
+        _, d_err = _api(base_url, token, "/api/update-check")
+        assert d_err["updateAvailable"] is False and d_err["latestVersion"] is None
+    finally:
+        server.shutdown()
+        server.server_close()
